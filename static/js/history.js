@@ -237,7 +237,7 @@ DETECTION METHOD
 ----------------
 Hybrid AI System combining:
 - Machine Learning (Random Forest)
-- Deep Learning (CNN)
+- Deep Learning (wav2vec 2.0)
 - Ensemble Fusion (Weighted Average)
 
 FEATURES ANALYZED

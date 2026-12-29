@@ -8,3 +8,12 @@ static/uploads/*
 data/uploads/*
 models/
 
+
+venv/
+data/
+models/
+models.zip
+__pycache__/
+static/uploads/
+evaluate_heldout.py
+

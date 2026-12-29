@@ -1,6 +1,8 @@
 import os
 import sys
 import logging
+import time
+import uuid
 import traceback
 from flask import Flask, render_template, request, jsonify
 from flask_cors import CORS
@@ -17,7 +19,7 @@ logger = logging.getLogger(__name__)
 app = Flask(__name__)
 CORS(app)
 
-app.config['SECRET_KEY'] = 'deepfake-detection-secret-key-2024'
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or os.urandom(32)
 app.config['UPLOAD_FOLDER'] = 'static/uploads'
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 app.config['ALLOWED_EXTENSIONS'] = {'wav', 'mp3', 'flac', 'ogg'}
@@ -28,72 +30,12 @@ predictor = None
 predictor_error = None
 
 
-def initialize_models():
-    global predictor, predictor_error
-
-    logger.info("=" * 60)
-    logger.info("INITIALIZING AI MODELS...")
-    logger.info("=" * 60)
-    sys.stdout.flush()
-
-    try:
-        ml_model_primary = 'models/ml_model/rf_pipeline.pkl'
-        ml_model_alias = 'models/ml_model/rf_classifier.pkl'
-        dl_model_keras = 'models/dl_model/cnn_model.keras'
-        dl_model_h5 = 'models/dl_model/cnn_model.h5'
-        scaler = 'models/ml_model/scaler.pkl'
-
-        ml_model_exists = os.path.exists(ml_model_primary) or os.path.exists(ml_model_alias)
-        ml_model_path = ml_model_primary if os.path.exists(ml_model_primary) else ml_model_alias
-
-        logger.info("Checking for model files...")
-        logger.info(f"ML Model (pipeline): {os.path.exists(ml_model_primary)}")
-        logger.info(f"ML Model (alias):    {os.path.exists(ml_model_alias)}")
-        logger.info(f"DL Model (.keras):   {os.path.exists(dl_model_keras)}")
-        logger.info(f"DL Model (.h5):      {os.path.exists(dl_model_h5)}")
-        logger.info(f"Scaler:              {os.path.exists(scaler)}")
-        sys.stdout.flush()
-
-        if not ml_model_exists:
-            raise FileNotFoundError(f"ML model not found at {ml_model_primary} or {ml_model_alias}")
-
-        from utils.hybrid_predictor import HybridPredictor
-
-        logger.info("Loading HybridPredictor...")
-        sys.stdout.flush()
-
-        predictor = HybridPredictor(ml_model_path=ml_model_path)
-
-        logger.info("✓ AI Models loaded successfully!")
-        logger.info(f"  - ML Model: {'✓' if predictor.ml_model else '✗'}")
-        logger.info(f"  - DL Model: {'✓' if predictor.dl_model else '✗'}")
-        logger.info(f"  - Scaler:   {'✓' if predictor.scaler else '✗'}")
-        logger.info("=" * 60)
-        sys.stdout.flush()
-
-        return True
-
-    except Exception as e:
-        predictor_error = str(e)
-        logger.error("=" * 60)
-        logger.error("FAILED TO LOAD MODELS")
-        logger.error(f"Error: {predictor_error}")
-        logger.error("=" * 60)
-        traceback.print_exc()
-        sys.stdout.flush()
-        return False
-
-
-logger.info("Starting server initialization...")
-sys.stdout.flush()
-models_loaded = initialize_models()
-
-if not models_loaded:
-    logger.warning("⚠ Server starting WITHOUT models loaded")
-else:
-    logger.info("✓ Server ready to accept requests")
-
-sys.stdout.flush()
+try:
+    from utils.hybrid_predictor import HybridPredictor
+    predictor = HybridPredictor()
+except Exception as e:
+    logger.exception("Failed to load models")
+    predictor_error = "Models could not be loaded"
 
 
 def allowed_file(filename):
@@ -110,24 +52,15 @@ def get_audio_duration(filepath):
         return None
 
 
-def clear_upload_folder():
-    try:
-        for filename in os.listdir(app.config['UPLOAD_FOLDER']):
-            file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-            if os.path.isfile(file_path):
-                os.unlink(file_path)
-    except Exception as e:
-        logger.error(f"Clear folder error: {e}")
-
-
-def _prediction_confidence_percent(p_real, prediction):
-    if p_real is None:
-        return None
-
-    if prediction == 1:
-        return round(p_real * 100, 2)
-    else:
-        return round((1.0 - p_real) * 100, 2)
+def remove_old_spectrograms(max_age=3600):
+    folder = app.config['UPLOAD_FOLDER']
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        try:
+            if time.time() - os.path.getmtime(path) > max_age:
+                os.remove(path)
+        except OSError:
+            pass
 
 
 @app.route('/')
@@ -152,9 +85,8 @@ def health_check():
             'status': 'healthy' if predictor else 'unhealthy',
             'models_loaded': {
                 'predictor': predictor is not None,
-                'ml_model': predictor.ml_model is not None if predictor else False,
-                'dl_model': predictor.dl_model is not None if predictor else False,
-                'scaler': predictor.scaler is not None if predictor else False
+                'ml_model': predictor is not None and predictor.ml_model is not None,
+                'dl_model': predictor is not None and predictor.dl_model is not None
             },
             'error': predictor_error
         }
@@ -193,111 +125,76 @@ def upload_file():
 
         logger.info(f"Processing: {file.filename}")
 
-        clear_upload_folder()
+        remove_old_spectrograms()
         filename = secure_filename(file.filename)
-        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        ext = file.filename.rsplit('.', 1)[1].lower()
+        uid = uuid.uuid4().hex
+        filepath = os.path.join(app.config['UPLOAD_FOLDER'], f'{uid}.{ext}')
         file.save(filepath)
 
-        import librosa
-        import numpy as np
-
-        duration = get_audio_duration(filepath)
-        if duration is None:
-            return jsonify({'success': False, 'error': 'Invalid audio file'}), 400
-
-        if duration > 60:
-            return jsonify({
-                'success': False,
-                'error': f'Audio too long ({duration:.1f}s). Max 60 seconds.'
-            }), 400
-
-        logger.info(f"Duration: {duration:.2f}s")
-
-        spectrogram_path = None
         try:
-            import matplotlib
-            matplotlib.use('Agg')
-            import matplotlib.pyplot as plt
-            import librosa.display
+            duration = get_audio_duration(filepath)
+            if duration is None:
+                return jsonify({'success': False, 'error': 'Invalid audio file'}), 400
+            if duration > 60:
+                return jsonify({'success': False, 'error': 'Audio too long. Max 60 seconds.'}), 400
 
-            y, sr = librosa.load(filepath, sr=22050, duration=30)
-            mel_spec = librosa.feature.melspectrogram(y=y, sr=sr, n_mels=128)
-            mel_spec_db = librosa.power_to_db(mel_spec, ref=np.max)
+            result = predictor.predict(filepath)
+            if result is None:
+                return jsonify({'success': False, 'error': 'Audio is silent or too short.'}), 400
 
-            spec_filename = f"spec_{filename.rsplit('.', 1)[0]}.png"
-            spec_filepath = os.path.join(app.config['UPLOAD_FOLDER'], spec_filename)
+            spectrogram_path = make_spectrogram(filepath, uid)
+        finally:
+            if os.path.exists(filepath):
+                os.remove(filepath)
 
-            fig, ax = plt.subplots(figsize=(12, 4))
-            librosa.display.specshow(mel_spec_db, sr=sr, hop_length=512, cmap='viridis', ax=ax)
-            ax.axis('off')
-            ax.set_frame_on(False)
-            plt.subplots_adjust(left=0, right=1, top=1, bottom=0)
-            plt.margins(0, 0)
-            plt.savefig(spec_filepath, dpi=100, bbox_inches='tight', pad_inches=0, facecolor='black')
-            plt.close('all')
-
-            spectrogram_path = f'/static/uploads/{spec_filename}'
-            logger.info("Spectrogram generated")
-        except Exception as e:
-            logger.warning(f"Spectrogram failed: {e}")
-
-        logger.info("Running prediction...")
-        result = predictor.predict_hybrid(filepath, method='weighted_average')
-        logger.info(f"Raw result: {result}")
-
-        if result['hybrid_prediction'] is None or result['hybrid_confidence'] is None:
-            logger.error("Both models failed to produce a prediction")
-            return jsonify({
-                'success': False,
-                'error': 'Audio analysis failed. File may be corrupted.'
-            }), 500
-
-        hybrid_pred = result['hybrid_prediction']
-        hybrid_p_real = result['hybrid_confidence']
-
-        is_fake = (hybrid_pred == 0)
-
-        if hybrid_pred == 1:
-            confidence_score = round(hybrid_p_real * 100, 2)
-        else:
-            confidence_score = round((1.0 - hybrid_p_real) * 100, 2)
-
-        ml_pred = result['ml_prediction']
-        dl_pred = result['dl_prediction']
-        ml_p_real = result['ml_confidence']
-        dl_p_real = result['dl_confidence']
-
-        ml_conf_pct = _prediction_confidence_percent(ml_p_real, ml_pred)
-        dl_conf_pct = _prediction_confidence_percent(dl_p_real, dl_pred)
-
-        response = {
+        real = result['is_real']
+        pct = lambda p: None if p is None else round(max(p, 1 - p) * 100, 2)
+        label = lambda p: None if p is None else int(p > 0.5)
+        logger.info("Result: %s ML=%s DL=%s method=%s", 'REAL' if real else 'FAKE',
+                    result['ml'], result['dl'], result['method'])
+        return jsonify({
             'success': True,
             'filename': filename,
             'duration': round(duration, 2),
-            'prediction': 'FAKE' if is_fake else 'REAL',
-            'is_fake': is_fake,
-            'confidence_score': confidence_score,
+            'prediction': 'REAL' if real else 'FAKE',
+            'is_fake': not real,
+            'confidence_score': round((result['hybrid'] if real else 1 - result['hybrid']) * 100, 2),
             'spectrogram_path': spectrogram_path,
             'debug': {
-                'ml_prediction': ml_pred,
-                'ml_confidence': ml_conf_pct,
-                'dl_prediction': dl_pred,
-                'dl_confidence': dl_conf_pct,
+                'ml_prediction': label(result['ml']),
+                'ml_confidence': pct(result['ml']),
+                'dl_prediction': label(result['dl']),
+                'dl_confidence': pct(result['dl']),
                 'method': result['method']
             }
-        }
+        }), 200
 
-        logger.info(
-            f"SUCCESS: {response['prediction']} ({response['confidence_score']}%) "
-            f"[ML={ml_pred}@{ml_conf_pct}%, DL={dl_pred}@{dl_conf_pct}%, method={result['method']}]"
-        )
+    except Exception:
+        logger.exception("Upload error")
+        return jsonify({'success': False, 'error': 'Analysis failed'}), 500
 
-        return jsonify(response), 200
 
-    except Exception as e:
-        logger.error(f"Upload error: {e}")
-        traceback.print_exc()
-        return jsonify({'success': False, 'error': str(e)}), 500
+def make_spectrogram(filepath, uid):
+    try:
+        import librosa
+        import librosa.display
+        import matplotlib
+        matplotlib.use('Agg')
+        from matplotlib.figure import Figure
+        import numpy as np
+
+        y, sr = librosa.load(filepath, sr=22050, duration=30)
+        mel = librosa.feature.melspectrogram(y=y, sr=sr, n_mels=128)
+        fig = Figure(figsize=(12, 4))
+        ax = fig.add_axes([0, 0, 1, 1])
+        librosa.display.specshow(librosa.power_to_db(mel, ref=np.max), sr=sr, cmap='viridis', ax=ax)
+        ax.axis('off')
+        fig.savefig(os.path.join(app.config['UPLOAD_FOLDER'], f'spec_{uid}.png'), dpi=100)
+        return f'/static/uploads/spec_{uid}.png'
+    except Exception:
+        logger.exception("Spectrogram failed")
+        return None
 
 
 @app.errorhandler(413)

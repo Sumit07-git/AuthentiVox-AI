@@ -1053,10 +1053,6 @@ section {
     margin-top: 1rem;
 }
 
-/* ========================================
-   NEW PROFESSIONAL RESULTS PAGE
-   ======================================== */
-
 
 .results-hero {
     background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
@@ -2163,10 +2159,6 @@ section {
         grid-column: 1 / -1;
     }
 }
-
-/* ========================================
-   HISTORY PAGE
-   ======================================== */
 
 .history-section {
     padding: 3rem 0;

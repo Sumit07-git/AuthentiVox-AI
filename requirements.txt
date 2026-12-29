@@ -24,3 +24,5 @@ gradio==4.44.0
 gunicorn
 setuptools
 wheel
+torch==2.4.1
+transformers==4.44.2
